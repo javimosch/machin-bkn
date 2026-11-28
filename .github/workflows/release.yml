@@ -2,8 +2,8 @@ name: release
 
 # Cut a release by pushing a version tag:
 #   git tag v0.1.0 && git push origin v0.1.0
-# This builds mbkn natively for linux/amd64 and linux/arm64 — the static
-# build links OpenSSL, so there is no cross toolchain to lean on — and
+# This builds mbkn natively for linux/amd64 and linux/arm64, as a musl static
+# binary made in Alpine (ci/build-static.sh) — no cross toolchain — and
 # attaches the binaries plus SHA256SUMS.txt, the same shape as the
 # machin/machin-365 releases. macOS and Windows are out: `machin build`
 # has no darwin target, and its windows target has no net/TLS, which a
@@ -31,11 +31,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install static link deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev zlib1g-dev libzstd-dev
-
       - name: Install machin v0.142.0
         run: |
           curl -fsSL -o /tmp/machin \
@@ -53,8 +48,11 @@ jobs:
       - name: Build mbkn
         run: |
           mkdir -p dist
-          ./build.sh cmd/serve.mfl -o "dist/mbkn-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
+          ci/build-static.sh "$MACHIN" "$MACHIN_FW" "dist/mbkn-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
           file "dist/mbkn-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
+
+      - name: Check it runs on other distributions
+        run: ci/check-portable.sh "dist/mbkn-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
 
       - name: Smoke test on this arch
         run: |

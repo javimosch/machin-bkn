@@ -11,11 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install static link deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev zlib1g-dev libzstd-dev
-
       - name: Install machin v0.142.0
         run: |
           curl -fsSL -o /tmp/machin \
@@ -30,8 +25,11 @@ jobs:
             https://github.com/javimosch/machin.git /tmp/machin-fw
           echo "MACHIN_FW=/tmp/machin-fw/framework" >> "$GITHUB_ENV"
 
-      - name: Build bkn binary
-        run: ./build.sh cmd/serve.mfl -o bkn
+      - name: Build bkn binary (musl static, as released)
+        run: ci/build-static.sh "$MACHIN" "$MACHIN_FW" bkn
+
+      - name: Check it runs on other distributions
+        run: ci/check-portable.sh bkn
 
       - name: Test suites (358 assertions)
         run: |
