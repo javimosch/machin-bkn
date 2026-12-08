@@ -112,5 +112,24 @@ chk "the org session is revoked"   "$("$M" auth sessions leaver@dog.io </dev/nul
 chk "its refresh is dead"          "$("$M" auth refresh "$LR" </dev/null | j 'd["error"]["message"]')" "refresh token is unknown, revoked or expired"
 chk "the orgless session survives" "$("$M" auth sessions leaver@dog.io </dev/null | j 'str([s["active"] for s in d["sessions"] if s["org"]==""][0])')" "True"
 
+# --- the last member cannot orphan org data -------------------------------
+# An org that has been syncing carries records keyed by its slug in
+# records.scope; emptying it would leave them unreachable to every tenant.
+# Removal refuses with a conflict, and deleting the org is the deliberate
+# purge that takes them — other orgs' rows in the same collection survive.
+"$M" auth user create loner@dog.io --password loner-pw-123 >/dev/null
+"$M" auth org create occupied --name Occupied >/dev/null
+"$M" auth member add occupied loner@dog.io --role owner >/dev/null
+"$M" store access zz/tasks --org-field org --access read=org --access create=org --access update=org --access delete=org >/dev/null
+"$M" store put zz/tasks --id t1 --data '{"org":"occupied","title":"x"}' >/dev/null
+"$M" store put zz/tasks --id t2 --data '{"org":"spared","title":"y"}' >/dev/null
+chk "last member remove refused w/ data" "$(rc "$M" auth member remove occupied loner@dog.io)" "95"
+chk "and it is a conflict"             "$("$M" auth member remove occupied loner@dog.io </dev/null | j 'd["error"]["type"]')" "conflict"
+chk "and it names the record count"    "$("$M" auth member remove occupied loner@dog.io </dev/null | j 'd["error"]["message"]')" "cannot remove the last member while the organization still owns 1 record"
+chk "the member is still there"        "$("$M" auth member list occupied </dev/null | j 'str(len(d["members"]))')" "1"
+chk "org delete still works"           "$("$M" auth org delete occupied </dev/null | j 'str(d["deleted"])')" "True"
+chk "the org's record went with it"    "$("$M" store list zz/tasks </dev/null | j 'str(d["total"])')" "1"
+chk "the other org's record survived"  "$("$M" store list zz/tasks </dev/null | j 'd["records"][0]["org"]')" "spared"
+
 echo "   [$PASS passed, $FAIL failed]"
 [ "$FAIL" -eq 0 ]

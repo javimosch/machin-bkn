@@ -301,6 +301,18 @@ func orgMemberStats(db, orgID) (members, owners) {
   if oe == "" { owners = int(parse(ov, 0)) }
 }
 
+// orgRecordCount counts the records an org's slug keys. A collection scoped
+// by org keeps the slug in records.scope — the same column the tenancy
+// predicate filters on — so this is exactly the set that becomes unreachable
+// once the org has no members: no token can carry the claim that opens it.
+func orgRecordCount(db, slug) (n) {
+  n = 0
+  rows := sqlite_query(db, "SELECT COUNT(*) AS c FROM records WHERE scope = ?", []string{slug})
+  if rows == "[]" { return }
+  v, e := json_get(rows, "[0].c")
+  if e == "" { n = int(parse(v, 0)) }
+}
+
 // --- sessions -------------------------------------------------------------
 
 // A refresh token is a bearer credential with a long life, so only its digest
@@ -453,15 +465,30 @@ func removeMember(db, orgRef, userRef) (ok, err) {
   u, userFound := findUser(db, userRef)
   if !userFound { err = "user not found"  return }
   cur, isMember := membershipRole(db, o.id, u.id)
-  if isMember && cur == "owner" {
-    // Removing the last owner while other members remain leaves an org
-    // nobody can administer: every membership write needs owner/admin, and
-    // recovery takes the server admin token. Emptying the org entirely is
-    // allowed — that is the same state as a freshly created one.
+  if isMember {
     mems, owns := orgMemberStats(db, o.id)
-    if mems-1 > 0 && owns-1 == 0 {
-      err = "cannot remove the last owner while the organization still has members"
-      return
+    if cur == "owner" {
+      // Removing the last owner while other members remain leaves an org
+      // nobody can administer: every membership write needs owner/admin, and
+      // recovery takes the server admin token.
+      if mems-1 > 0 && owns-1 == 0 {
+        err = "cannot remove the last owner while the organization still has members"
+        return
+      }
+    }
+    // Emptying the org is the same state as a freshly created one ONLY while
+    // the org owns nothing. A used org's records are keyed by its slug, and a
+    // memberless org leaves them unreachable to every tenant — the orphaning
+    // edge the last-owner guard does not reach. The way through is not a
+    // quieter remove: it is deleting the org, which purges them.
+    if mems-1 == 0 {
+      owned := orgRecordCount(db, o.slug)
+      if owned > 0 {
+        word := "records"
+        if owned == 1 { word = "record" }
+        err = "cannot remove the last member while the organization still owns " + str(owned) + " " + word
+        return
+      }
     }
   }
   sqlite_exec(db, "DELETE FROM memberships WHERE org_id = ? AND user_id = ?", []string{o.id, u.id})
@@ -563,12 +590,17 @@ func revokeUserSessions(db, idOrEmail) (n, err) {
   sqlite_exec(db, "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at = ''", []string{nowStamp(), u.id})
 }
 
-// Deleting an org takes its memberships with it. The users survive: an
-// organization going away is not a reason to delete people.
+// Deleting an org takes its memberships, its sessions and its org-scoped
+// records with it. The users survive: an organization going away is not a
+// reason to delete people. The records must go too — keyed by the slug they
+// are unreachable the moment the org row is, and a slug reused by a later
+// org would otherwise inherit a stranger's data.
 func deleteOrg(db, slugOrID) (ok) {
   ok = false
   o, found := findOrg(db, slugOrID)
   if !found { return }
+  sqlite_exec(db, "DELETE FROM records WHERE scope = ?", []string{o.slug})
+  sqlite_exec(db, "UPDATE sessions SET revoked_at = ? WHERE org = ? AND revoked_at = ''", []string{nowStamp(), o.slug})
   sqlite_exec(db, "DELETE FROM memberships WHERE org_id = ?", []string{o.id})
   sqlite_exec(db, "DELETE FROM orgs WHERE id = ?", []string{o.id})
   ok = true

@@ -145,5 +145,23 @@ chk "re-added member reads again"          "$(req GET '/v1/store/m365/tasks' "$B
 chk "with the live role, not the stale one" "$(req GET /v1/auth/me "$BOB_ALICE" '' | j 'd["claims"]["org_role"]')" "admin"
 req DELETE /v1/auth/orgs/aliceorg/members/bob@example.com "$ALICE" '' >/dev/null
 
+# --- emptying an org cannot orphan its data; deleting it is the purge ------
+# alice is aliceorg's only member and the org still owns a record, so the
+# last-member remove must refuse rather than leave the row unreachable.
+chk "last member remove is refused"      "$(st DELETE /v1/auth/orgs/aliceorg/members/alice@example.com "$ALICE" '')" "409"
+chk "the refusal is a conflict"          "$(req DELETE /v1/auth/orgs/aliceorg/members/alice@example.com "$ALICE" '' | j 'd["error"]["type"]')" "conflict"
+chk "non-member cannot delete the org"   "$(st DELETE /v1/auth/orgs/aliceorg "$BOB" '')" "403"
+# a member below owner cannot delete it either — alice is still aliceorg's
+# owner here, so make her a plain member of boborg first.
+req POST /v1/auth/orgs/boborg/members adm '{"user":"alice@example.com","role":"member"}' >/dev/null
+chk "a non-owner member cannot delete"   "$(st DELETE /v1/auth/orgs/boborg "$ALICE" '')" "403"
+DEL=$(req DELETE /v1/auth/orgs/aliceorg "$ALICE" '')
+chk "the owner deletes her org"          "$(echo "$DEL" | j 'd["deleted"]+"/"+str(d["records_deleted"])')" "aliceorg/1"
+chk "the org is gone afterwards"         "$(st GET /v1/auth/orgs/aliceorg/members adm '')" "404"
+chk "its record went with it"            "$(req GET /v1/store/m365/tasks adm '' | j 'd["count"]')" "1"
+chk "admin purges boborg too"            "$(req DELETE /v1/auth/orgs/boborg adm '' | j 'str(d["records_deleted"])')" "2"
+chk "m365/tasks is empty now"            "$(req GET /v1/store/m365/tasks adm '' | j 'd["count"]')" "0"
+chk "shared/notes is empty now"          "$(req GET /v1/store/shared/notes adm '' | j 'd["count"]')" "0"
+
 echo "   [$PASS passed, $FAIL failed]"
 [ "$FAIL" -eq 0 ]
