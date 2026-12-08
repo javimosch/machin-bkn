@@ -659,8 +659,13 @@ func runCLI(a) (code) {
     }
     if a[2] == "org" {
       if a[3] == "delete" {
+        // Count before the delete so the answer says what the purge took:
+        // org-scoped records die with the org, and silently is not a report.
+        dOrg, dFound := findOrg(db, a[4])
+        if !dFound { println(cliErr(92, "not_found", "organization not found"))  code = 92  return }
+        purged := orgRecordCount(db, dOrg.slug)
         if !deleteOrg(db, a[4]) { println(cliErr(92, "not_found", "organization not found"))  code = 92  return }
-        emit("{\"ok\":true,\"deleted\":true}")
+        emit("{\"ok\":true,\"deleted\":true,\"records_deleted\":" + str(purged) + "}")
         return
       }
     }
@@ -1178,6 +1183,7 @@ func errKind(msg) (code, kind) {
   if index(msg, "already exists") >= 0 { code = 95  kind = "already_exists"  return }
   if index(msg, "already a member") >= 0 { code = 95  kind = "already_exists"  return }
   if index(msg, "last owner") >= 0 { code = 95  kind = "conflict"  return }
+  if index(msg, "last member") >= 0 { code = 95  kind = "conflict"  return }
 }
 
 // Emit a library error with the code its message implies.

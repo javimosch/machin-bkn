@@ -167,6 +167,8 @@ func authStatus(err) (status, kind) {
   if err == "an organization with that slug already exists" { status = "409 Conflict"  kind = "already_exists" }
   if err == "user is already a member of this organization" { status = "409 Conflict"  kind = "already_exists" }
   if err == "cannot remove the last owner while the organization still has members" { status = "409 Conflict"  kind = "conflict" }
+  // The count is part of the message, so this one matches on its prefix.
+  if has_prefix(err, "cannot remove the last member") { status = "409 Conflict"  kind = "conflict" }
   if err == "email is not valid" { status = "400 Bad Request"  kind = "validation_error" }
   if err == "password must be at least 8 characters" { status = "400 Bad Request"  kind = "validation_error" }
   if err == "role must be one of: user, admin" { status = "400 Bad Request"  kind = "validation_error" }
@@ -337,6 +339,25 @@ func authRoutes(req, q, segs) (res) {
       if !isAdmin { res = errRes("403 Forbidden", "forbidden", "missing or invalid bearer token")  return }
       orgs := listOrgs(gDB)
       res = jsonRes("200 OK", "{\"ok\":true,\"count\":" + str(countArray(gDB, orgs)) + ",\"orgs\":" + orgs + "}")
+      return
+    }
+    // DELETE /v1/auth/orgs/<slug> disposes of the whole workspace — the
+    // memberships, the org-scoped records keyed by its slug and the org's
+    // sessions. This is the deliberate counterpart to the last-member guard
+    // on removeMember: data cannot be orphaned by leaving, only destroyed on
+    // purpose. Owner work, like minting or stripping owner — the admin token
+    // always may, an org owner may for their own org.
+    if len(segs) == 4 && req.method == "DELETE" {
+      o, orgFound := findOrg(gDB, segs[3])
+      if !orgFound { res = errRes("404 Not Found", "not_found", "organization not found")  return }
+      if !isAdmin {
+        orole, omember := membershipRole(gDB, o.id, caller)
+        if !omember { res = errRes("403 Forbidden", "forbidden", "you need to be member of this organization")  return }
+        if orole != "owner" { res = errRes("403 Forbidden", "forbidden", "only an owner can delete the organization")  return }
+      }
+      purged := orgRecordCount(gDB, o.slug)
+      if !deleteOrg(gDB, segs[3]) { res = errRes("404 Not Found", "not_found", "organization not found")  return }
+      res = jsonRes("200 OK", "{\"ok\":true,\"deleted\":" + jsonQuote(o.slug) + ",\"records_deleted\":" + str(purged) + "}")
       return
     }
     // /v1/auth/orgs/<slug>/members[/<user>] — membership is addressed under
