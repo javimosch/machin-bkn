@@ -526,10 +526,27 @@ export func hostCall(op, argsJSON, db, name, net) (out) {
   }
 
   if op == "files.put" {
+    // The Go build reads contentType/encoding/metadata out of the options
+    // object, camelCase and all. encoding "base64" means the content string
+    // is a base64 encoding of the real bytes — the only way binary survives
+    // a JavaScript string — so it is decoded before storing. Reading
+    // .content_type instead of .contentType here was a silent divergence:
+    // every script upload landed as literal base64 text.
+    putOpts := argRaw(argsJSON, 3)
     putCtype := ""
-    ct, ctErr := json_get(argRaw(argsJSON, 3), ".content_type")
+    ct, ctErr := json_get(putOpts, ".contentType")
     if ctErr == "" { putCtype = unescape(unquote(ct)) }
-    _, putErr, _ := putFile(db, argAt(argsJSON, 0), argAt(argsJSON, 1), bytes(argAt(argsJSON, 2)), putCtype, "{}")
+    ct2, ctErr2 := json_get(putOpts, ".content_type")
+    if ctErr2 == "" { putCtype = unescape(unquote(ct2)) }
+    putMeta := "{}"
+    pm, pmErr := json_get(putOpts, ".metadata")
+    if pmErr == "" { putMeta = pm }
+    putBody := bytes(argAt(argsJSON, 2))
+    enc, encErr := json_get(putOpts, ".encoding")
+    if encErr == "" {
+      if unescape(unquote(enc)) == "base64" { putBody = base64_decode_bytes(argAt(argsJSON, 2)) }
+    }
+    _, putErr, _ := putFile(db, argAt(argsJSON, 0), argAt(argsJSON, 1), putBody, putCtype, putMeta)
     if putErr != "" { out = hostErr(putErr)  return }
     // Re-read so the answer is the sandbox shape. putFile returns the HTTP
     // shape (`ns`, `ctype`), which is pinned by the acceptance suite and is
@@ -569,6 +586,24 @@ export func hostCall(op, argsJSON, db, name, net) (out) {
     derr := deleteFile(db, argAt(argsJSON, 0), argAt(argsJSON, 1))
     if derr != "" { out = hostErr(derr)  return }
     out = hostOK("true")
+    return
+  }
+
+  if op == "files.sign" {
+    // Parity with the Go build: a URL the holder can open without any other
+    // credential, defaulting to a day. The ttl is a duration string ("10m",
+    // "1h"); parseAge covers the same ground Go's time.ParseDuration does
+    // here, and a bad shape is an error rather than a silent default.
+    signTtl := 86400
+    signOpts := argRaw(argsJSON, 2)
+    ttlStr, ttlErr := json_get(signOpts, ".ttl")
+    if ttlErr == "" {
+      signTtl = parseAge(unescape(unquote(ttlStr)))
+      if signTtl < 0 { out = hostErr("ttl must look like 30s, 10m or 1h")  return }
+    }
+    signURL, signErr := signFile(db, argAt(argsJSON, 0), argAt(argsJSON, 1), signTtl)
+    if signErr != "" { out = hostErr(signErr)  return }
+    out = hostOK(jsonQuote(signURL))
     return
   }
 
