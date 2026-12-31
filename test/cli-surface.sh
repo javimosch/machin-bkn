@@ -49,6 +49,27 @@ chk "files delete"                "$("$M" files delete pics f.txt </dev/null | j
 chk "and it is gone"              "$("$M" files list pics </dev/null | j 'len(d["files"])')" "0"
 chk "delete of a gone file"       "$(rc "$M" files delete pics f.txt)" "92"
 
+# files put: an unreadable path must fail rather than store a permanent
+# 0-byte object reported as success; the documented flags parse; an existing
+# name refuses unless --overwrite.
+chk "put of a missing path"       "$(rc "$M" files put pics "$WORK/nope.bin")" "92"
+chk "and the error is typed"      "$("$M" files put pics "$WORK/nope.bin" </dev/null 2>&1 | j 'd["error"]["type"]')" "not_found"
+chk "a directory is not a file"   "$(rc "$M" files put pics "$WORK")" "85"
+: > "$WORK/empty.bin"
+chk "an empty file still uploads" "$("$M" files put pics "$WORK/empty.bin" --name empty.bin </dev/null | j 'str(d["file"]["size"])')" "0"
+"$M" files put pics "$WORK/f.txt" --name keep.txt >/dev/null 2>&1
+chk "re-put refuses the name"     "$("$M" files put pics "$WORK/f.txt" --name keep.txt </dev/null 2>&1 | j 'd["error"]["type"]+"/"+str(d["error"]["code"])')" "already_exists/95"
+chk "and exits 95"                "$(rc "$M" files put pics "$WORK/f.txt" --name keep.txt)" "95"
+chk "--overwrite replaces it"     "$("$M" files put pics "$WORK/f.txt" --name keep.txt --overwrite </dev/null | j 'str(d["ok"])')" "True"
+"$M" files put pics "$WORK/f.txt" --name meta.txt --meta '{"k":"v"}' >/dev/null 2>&1
+chk "--meta round-trips"          "$("$M" files show pics meta.txt </dev/null | j 'd["file"]["meta"]["k"]')" "v"
+chk "bad --meta is rejected"      "$(rc "$M" files put pics "$WORK/f.txt" --name badmeta.txt --meta 'nope')" "85"
+printf 'pipe-bytes' | "$M" files put pics - --name pipe.txt --stdin >/dev/null 2>&1
+chk "--stdin reads the stream"    "$("$M" files show pics pipe.txt </dev/null | j 'str(d["file"]["size"])')" "10"
+chk "the old --file form fails"   "$(rc "$M" files put pics "$WORK/f.txt" --file "$WORK/f.txt")" "85"
+chk "an unknown flag fails"       "$(rc "$M" files put pics "$WORK/f.txt" --bogus)" "85"
+chk "put with no path fails"      "$(rc "$M" files put pics)" "85"
+
 # --- lock ------------------------------------------------------------------
 OWNER=$("$M" lock acquire job.x --ttl 5m </dev/null | j 'd["owner"]')
 chk "acquire returns an owner"    "$([ -n "$OWNER" ] && echo yes || echo no)" "yes"
