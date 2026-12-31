@@ -846,12 +846,17 @@ func filesRoutes(req, q, segs) (res) {
 
   if req.method == "POST" || req.method == "PUT" {
     if !isAdmin { res = errRes("403 Forbidden", "not_authenticated", "missing or invalid bearer token")  return }
-    out, err, kind := putFile(gDB, ns, name, req.body_bytes, header(req, "content-type"), qGet(q, "meta"))
+    // The contract's already_exists refusal is a property of the write, not
+    // of the CLI verb that reaches it: an existing ns/name answers 409 unless
+    // the caller replaces it deliberately (DELETE then PUT, or the CLI's
+    // --overwrite). The claim and the write are one statement in putFile.
+    out, err, kind := putFile(gDB, ns, name, req.body_bytes, header(req, "content-type"), qGet(q, "meta"), false)
     if err != "" {
       status := "400 Bad Request"
       if kind == "not_found" { status = "404 Not Found" }
       if kind == "too_large" { status = "413 Payload Too Large" }
       if kind == "type_refused" { status = "415 Unsupported Media Type" }
+      if kind == "already_exists" { status = "409 Conflict" }
       if kind == "internal_error" { status = "500 Internal Server Error" }
       res = errRes(status, kind, err)
       return

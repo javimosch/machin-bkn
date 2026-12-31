@@ -63,9 +63,13 @@ func runCLI(a) (code) {
       }
     }
   }
-  if a[1] == "files" {
+  // len(a) > 2 before a[2] is read anywhere below: release builds have no
+  // bounds checks, so `mbkn files` alone used to index off the end.
+  if a[1] == "files" && len(a) > 2 {
     if a[2] == "ns" {
+      if len(a) < 4 { println(cliErr(85, "invalid_argument_value", "files ns needs a subcommand"))  code = 85  return }
       if a[3] == "create" {
+        if len(a) < 5 { println(cliErr(85, "invalid_argument_value", "files ns create needs <name>"))  code = 85  return }
         backend := "local"
         maxBytes := 0
         allow := []string{}
@@ -99,6 +103,7 @@ func runCLI(a) (code) {
         return
       }
       if a[3] == "delete" {
+        if len(a) < 5 { println(cliErr(85, "invalid_argument_value", "files ns delete needs <name>"))  code = 85  return }
         err := deleteNs(db, a[4])
         if err != "" { println(cliErrAuto(err))  code = cliCodeAuto(err)  return }
         emit("{\"ok\":true,\"deleted\":true}")
@@ -480,37 +485,103 @@ func runCLI(a) (code) {
     }
   }
 
-  if a[1] == "files" {
+  if a[1] == "files" && len(a) > 2 {
     if a[2] == "list" {
-      body, count := listFiles(db, a[3], 100, 0)
+      if len(a) < 4 { println(cliErr(85, "invalid_argument_value", "files list needs <namespace>"))  code = 85  return }
+      limit := 100
+      offset := 0
+      i := 4
+      while i < len(a) {
+        if a[i] == "--limit" { if i+1 < len(a) { if looksNumeric(a[i+1]) { limit = int(parse(a[i+1], 0)) } } }
+        if a[i] == "--offset" { if i+1 < len(a) { if looksNumeric(a[i+1]) { offset = int(parse(a[i+1], 0)) } } }
+        i = i + 1
+      }
+      body, count := listFiles(db, a[3], limit, offset)
       emit("{\"ok\":true,\"count\":" + str(count) + ",\"files\":" + body + "}")
       return
     }
     if a[2] == "show" {
+      if len(a) < 5 { println(cliErr(85, "invalid_argument_value", "files show needs <namespace> <name>"))  code = 85  return }
       f, found := findFile(db, a[3], a[4])
       if !found { println(cliErr(92, "not_found", "file not found"))  code = 92  return }
       emit("{\"ok\":true,\"file\":" + fileJSON(f) + "}")
       return
     }
     if a[2] == "put" {
+      // <namespace> <path> are positional; everything after is a flag. A path
+      // slot holding "--file" is the guide's old syntax arriving here, and it
+      // used to be read as a literal filename — now it is a usage error.
+      if len(a) < 5 || has_prefix(a[4], "--") {
+        println(cliErr(85, "invalid_argument_value", "files put needs <namespace> <path>"))
+        code = 85
+        return
+      }
       name := ""
       ctype := ""
+      meta := ""
+      overwrite := false
+      useStdin := false
       i := 5
       while i < len(a) {
-        if a[i] == "--name" { if i+1 < len(a) { name = a[i+1] } }
-        if a[i] == "--content-type" { if i+1 < len(a) { ctype = a[i+1] } }
+        if a[i] == "--name" || a[i] == "--content-type" || a[i] == "--meta" {
+          if i+1 >= len(a) {
+            println(cliErr(85, "invalid_argument_value", a[i] + " needs a value"))
+            code = 85
+            return
+          }
+          if a[i] == "--name" { name = a[i+1] }
+          if a[i] == "--content-type" { ctype = a[i+1] }
+          if a[i] == "--meta" { meta = a[i+1] }
+          i = i + 2
+          continue
+        }
+        if a[i] == "--overwrite" { overwrite = true  i = i + 1  continue }
+        if a[i] == "--stdin" { useStdin = true  i = i + 1  continue }
+        if has_prefix(a[i], "--") {
+          println(cliErr(85, "invalid_argument_value", "unknown flag " + a[i] + " for files put"))
+          code = 85
+          return
+        }
         i = i + 1
       }
       if name == "" { name = baseName(a[4]) }
+      fileBytes := bytes("")
+      if useStdin {
+        fileBytes = stdinBytes()
+      } else {
+        // read_file_bytes answers empty on error AND on a genuinely empty
+        // file, so the stat comes first: a missing path must not become a
+        // permanent 0-byte object reported as a successful upload.
+        fkind, fsize, _ := stat(a[4])
+        if fkind == 0 {
+          println(cliErr(92, "not_found", "cannot read " + a[4] + ": no such file"))
+          code = 92
+          return
+        }
+        if fkind == 2 {
+          println(cliErr(85, "validation_error", "cannot read " + a[4] + ": is a directory"))
+          code = 85
+          return
+        }
+        fileBytes = read_file_bytes(a[4])
+        if len(fileBytes) == 0 && fsize > 0 {
+          println(cliErr(85, "validation_error", "cannot read " + a[4]))
+          code = 85
+          return
+        }
+      }
       // Distinct name: `:=` is function-scoped here, and `body` is already a
       // string elsewhere in runCLI.
-      fileBytes := read_file_bytes(a[4])
-      out, err, _ := putFile(db, a[3], name, fileBytes, ctype, "{}")
-      if err != "" { println(cliErrAuto(err))  code = cliCodeAuto(err)  return }
+      out, err, putKind := putFile(db, a[3], name, fileBytes, ctype, meta, overwrite)
+      if err != "" {
+        if putKind == "already_exists" { println(cliErr(95, "already_exists", err))  code = 95  return }
+        println(cliErrAuto(err))  code = cliCodeAuto(err)  return
+      }
       emit("{\"ok\":true,\"file\":" + out + "}")
       return
     }
     if a[2] == "get" {
+      if len(a) < 5 { println(cliErr(85, "invalid_argument_value", "files get needs <namespace> <name>"))  code = 85  return }
       f, found := findFile(db, a[3], a[4])
       if !found { println(cliErr(92, "not_found", "file not found"))  code = 92  return }
       dest := ""
@@ -919,8 +990,9 @@ func runCLI(a) (code) {
     }
   }
 
-  if a[1] == "files" {
+  if a[1] == "files" && len(a) > 2 {
     if a[2] == "sign" {
+      if len(a) < 5 { println(cliErr(85, "invalid_argument_value", "files sign needs <namespace> <name>"))  code = 85  return }
       ttl := 86400
       baseURL := ""
       i := 5
@@ -935,6 +1007,7 @@ func runCLI(a) (code) {
       return
     }
     if a[2] == "delete" {
+      if len(a) < 5 { println(cliErr(85, "invalid_argument_value", "files delete needs <namespace> <name>"))  code = 85  return }
       dErr := deleteFile(db, a[3], a[4])
       if dErr != "" { println(cliErr(92, "not_found", dErr))  code = 92  return }
       emit("{\"ok\":true,\"deleted\":true}")
@@ -1223,6 +1296,18 @@ func cliErrS(code, kind, msg, suggestions) (s) {
   s = s + "}}"
 }
 
+// stdinBytes reads all of fd 0 as raw bytes. read_stdin returns a string,
+// and a string round trip truncates at the first NUL — which a PNG has at
+// byte 8 — so --stdin goes through the fd interface instead.
+func stdinBytes() (out) {
+  out = bytes("")
+  while true {
+    chunk := read_bytes(0)
+    if len(chunk) == 0 { break }
+    out = bytes_concat(out, chunk)
+  }
+}
+
 func baseName(p) (n) {
   n = p
   i := len(p) - 1
@@ -1316,12 +1401,12 @@ func helpJSON() (s) {
   cmds = append(cmds, "\"files ns create\":{\"args\":[\"name\"],\"flags\":[\"--backend <local|s3>\",\"--max-bytes <n>\",\"--allow-type <t>\",\"--public\",\"--signing-key <key|auto>\"]}")
   cmds = append(cmds, "\"files ns list\":{\"args\":[],\"flags\":[]}")
   cmds = append(cmds, "\"files ns delete\":{\"args\":[\"name\"],\"flags\":[]}")
-  cmds = append(cmds, "\"files put\":{\"args\":[\"ns\",\"path\"],\"flags\":[\"--name <n>\",\"--content-type <t>\"]}")
-  cmds = append(cmds, "\"files get\":{\"args\":[\"ns\",\"name\"],\"flags\":[\"--out <path>\"]}")
-  cmds = append(cmds, "\"files show\":{\"args\":[\"ns\",\"name\"],\"flags\":[]}")
+  cmds = append(cmds, "\"files put\":{\"args\":[\"namespace\",\"path\"],\"flags\":[\"--name <n>\",\"--content-type <t>\",\"--meta <json>\",\"--overwrite\",\"--stdin\"]}")
+  cmds = append(cmds, "\"files get\":{\"args\":[\"namespace\",\"name\"],\"flags\":[\"--out <path>\"]}")
+  cmds = append(cmds, "\"files show\":{\"args\":[\"namespace\",\"name\"],\"flags\":[]}")
   cmds = append(cmds, "\"files sign\":{\"args\":[\"namespace\",\"name\"],\"flags\":[\"--ttl <duration>\",\"--base-url <url>\"]}")
   cmds = append(cmds, "\"files delete\":{\"args\":[\"namespace\",\"name\"],\"flags\":[]}")
-  cmds = append(cmds, "\"files list\":{\"args\":[\"ns\"],\"flags\":[]}")
+  cmds = append(cmds, "\"files list\":{\"args\":[\"namespace\"],\"flags\":[\"--limit <n>\",\"--offset <n>\"]}")
   cmds = append(cmds, "\"events emit\":{\"args\":[\"stream\",\"type\"],\"flags\":[\"--level <l>\",\"--subject <s>\",\"--data <json>\"]}")
   cmds = append(cmds, "\"events list\":{\"args\":[\"stream\"],\"flags\":[\"--level <l>\",\"--since <age>\",\"--limit <n>\"]}")
   cmds = append(cmds, "\"events prune\":{\"args\":[],\"flags\":[\"--older-than <age>\",\"--stream <s>\"]}")

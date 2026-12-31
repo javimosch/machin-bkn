@@ -167,10 +167,24 @@ func validFileName(name) (ok) {
   ok = true
 }
 
-// putFile writes the blob under its digest and points ns/name at it. The
-// write is unconditional: a blob is its own content, so re-writing identical
-// bytes is a no-op by definition and cheaper than checking first.
-func putFile(db, ns, name, body, ctype, meta) (out, err, kind) {
+// meta lands raw in fileJSON, so it must be JSON: an invalid value would
+// make every later read of this file emit a broken document.
+func metaIsJSON(db, meta) (ok) {
+  ok = false
+  rows := sqlite_query(db, "SELECT json_valid(?) AS v", []string{meta})
+  if rows == "[]" { return }
+  v, _ := json_get(rows, "[0].v")
+  ok = v == "1"
+}
+
+// putFile writes the blob under its digest and points ns/name at it. A blob
+// is its own content, so re-writing identical bytes is a no-op by definition
+// and cheaper than checking first — but a NAME is not content: unless
+// overwrite is set, an existing ns/name is refused with already_exists, and
+// the claim and the write are one statement so two uploads racing for the
+// same new name give one success and one already_exists rather than one
+// silently replacing the other.
+func putFile(db, ns, name, body, ctype, meta, overwrite) (out, err, kind) {
   out = ""
   err = ""
   kind = ""
@@ -191,6 +205,15 @@ func putFile(db, ns, name, body, ctype, meta) (out, err, kind) {
     }
   }
   if meta == "" { meta = "{}" }
+  if !metaIsJSON(db, meta) { err = "meta must be a JSON value"  kind = "validation_error"  return }
+  if !overwrite {
+    _, taken := findFile(db, ns, name)
+    if taken {
+      err = "file " + ns + "/" + name + " already exists"
+      kind = "already_exists"
+      return
+    }
+  }
 
   sha := hexOf(sha256_bytes(body))
   mkdir(blobDir())
@@ -200,8 +223,27 @@ func putFile(db, ns, name, body, ctype, meta) (out, err, kind) {
     return
   }
   stamp := nowStamp()
-  sqlite_exec(db, "INSERT INTO files (ns, name, sha256, size, ctype, meta, created_at, updated_at) VALUES (?,?,?,CAST(? AS INTEGER),?,?,?,?) ON CONFLICT(ns, name) DO UPDATE SET sha256 = excluded.sha256, size = excluded.size, ctype = excluded.ctype, meta = excluded.meta, updated_at = excluded.updated_at", []string{ns, name, sha, str(len(body)), ctype, meta, stamp, stamp})
-  f, _ := findFile(db, ns, name)
+  if overwrite {
+    sqlite_exec(db, "INSERT INTO files (ns, name, sha256, size, ctype, meta, created_at, updated_at) VALUES (?,?,?,CAST(? AS INTEGER),?,?,?,?) ON CONFLICT(ns, name) DO UPDATE SET sha256 = excluded.sha256, size = excluded.size, ctype = excluded.ctype, meta = excluded.meta, updated_at = excluded.updated_at", []string{ns, name, sha, str(len(body)), ctype, meta, stamp, stamp})
+    f, _ := findFile(db, ns, name)
+    out = fileJSON(f)
+    return
+  }
+  // DO NOTHING makes the INSERT the claim: a racer that got there first
+  // leaves a row that is not ours, which is the already_exists answer —
+  // checked by content, so an identical racing upload still succeeds.
+  sqlite_exec(db, "INSERT INTO files (ns, name, sha256, size, ctype, meta, created_at, updated_at) VALUES (?,?,?,CAST(? AS INTEGER),?,?,?,?) ON CONFLICT(ns, name) DO NOTHING", []string{ns, name, sha, str(len(body)), ctype, meta, stamp, stamp})
+  f, stored := findFile(db, ns, name)
+  if !stored {
+    err = "the file was not stored (the database may be locked by another process)"
+    kind = "internal_error"
+    return
+  }
+  if f.sha256 != sha || f.ctype != ctype || f.meta != meta {
+    err = "file " + ns + "/" + name + " already exists"
+    kind = "already_exists"
+    return
+  }
   out = fileJSON(f)
 }
 

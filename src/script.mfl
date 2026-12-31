@@ -546,7 +546,11 @@ export func hostCall(op, argsJSON, db, name, net) (out) {
     if encErr == "" {
       if unescape(unquote(enc)) == "base64" { putBody = base64_decode_bytes(argAt(argsJSON, 2)) }
     }
-    _, putErr, _ := putFile(db, argAt(argsJSON, 0), argAt(argsJSON, 1), putBody, putCtype, putMeta)
+    // Scripts keep the unconditional write: bkn.files.put is the sandbox
+    // primitive, and idempotent re-put is what a retrying script wants. The
+    // already_exists refusal is a CLI-verb contract (--overwrite opts in the
+    // other way), not a sandbox one.
+    _, putErr, _ := putFile(db, argAt(argsJSON, 0), argAt(argsJSON, 1), putBody, putCtype, putMeta, true)
     if putErr != "" { out = hostErr(putErr)  return }
     // Re-read so the answer is the sandbox shape. putFile returns the HTTP
     // shape (`ns`, `ctype`), which is pinned by the acceptance suite and is
